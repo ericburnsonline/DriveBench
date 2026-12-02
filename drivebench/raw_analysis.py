@@ -1,3 +1,4 @@
+
 """Read-only evidence scanning and controlled third-party recovery helpers.
 
 No source-device writes are issued by this module. Found signatures are
@@ -7,6 +8,8 @@ saved in DriveBench's history.
 from __future__ import annotations
 
 import collections
+import selectors
+import sys
 import math
 import os
 import re
@@ -220,7 +223,7 @@ class EvidenceCounter:
             'fully_scanned': fully_scanned,
             'uniform_byte_pattern': uniform,
             'zero_fraction_in_examined_bytes': round(self.zero_bytes / self.bytes_read, 6) if self.bytes_read else None,
-            'sample_entropy_bits_per_byte': round(entropy, 3),
+            'sample_entropy_bits_per_byte': round(entropy, 6) if False else round(entropy, 3),
             'file_signature_candidates': dict(sorted(self.counts.items())),
             'first_signature_offsets_bytes': self.first_offsets,
             'structural_markers': structures,
@@ -375,6 +378,162 @@ def _destination_directory(disk: dict, dest: str) -> Path:
     return base
 
 
+# PhotoRec may send errors to stdout as well as stderr. Capture both in
+# private files rather than allowing its control sequences and diagnostics to
+# repaint the DriveBench terminal. Counts are diagnostic *messages*, not a
+# count of damaged sectors or files: a tool can report one fault many times.
+_RECOVERY_ERROR = re.compile(
+    r"\b(?:error|failed|failure|cannot|can't|unable|i/o|unreadable|"
+    r"corrupt(?:ed|ion)?|permission denied|timed out)\b", re.IGNORECASE)
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _error_message(text: str) -> bool:
+    """Identify likely diagnostics, excluding repeated '0 errors' status lines."""
+    if re.search(r"\b(?:no|zero|0)\s+(?:read\s+)?errors?\b", text, re.IGNORECASE):
+        return False
+    if re.search(r"\b(?:read\s+)?errors?\s*:\s*0\b", text, re.IGNORECASE):
+        return False
+    # An updating progress counter is not one new error event per redraw.
+    if re.fullmatch(r".*\b(?:read\s+)?errors?\s*:\s*[0-9]+\s*", text,
+                    re.IGNORECASE):
+        return False
+    return bool(_RECOVERY_ERROR.search(text))
+
+
+def _show_recovery_errors(error_path: Path, *, max_lines: int = 60) -> None:
+    """Use a pager for long logs instead of flooding the terminal again."""
+    if shutil.which('less') and sys.stdin.isatty():
+        subprocess.run(['less', '--', str(error_path)], check=False)
+        return
+    with error_path.open('r', encoding='utf-8', errors='replace') as stream:
+        for index, line in enumerate(stream):
+            if index >= max_lines:
+                print(f'... further messages in {error_path}')
+                break
+            print(line.rstrip('\n'))
+
+
+def _run_photorec_captured(argv: list[str], base: Path) -> dict:
+    """Stream PhotoRec output to files, updating one terminal status line.
+
+    Neither child output stream is inherited by the terminal. Pipes are drained
+    concurrently to prevent PhotoRec from blocking on a full pipe, and output
+    is written incrementally to avoid unbounded memory growth on long runs.
+    """
+    stdout_path = base.parent / f'{base.name}-photorec-output.log'
+    stderr_path = base.parent / f'{base.name}-photorec-stderr.log'
+    error_path = base.parent / f'{base.name}-photorec-errors.txt'
+    paths = (stdout_path, stderr_path, error_path)
+    if any(path.exists() for path in paths):
+        raise AnalysisError('Recovery logs already exist; choose a fresh output location')
+
+    import contextlib
+    with contextlib.ExitStack() as stack:
+        out_file = stack.enter_context(stdout_path.open('xb'))
+        err_file = stack.enter_context(stderr_path.open('xb'))
+        matched = stack.enter_context(error_path.open('x', encoding='utf-8'))
+        for path in paths:
+            path.chmod(0o600)  # Recovery logs may include private filenames.
+        print('PhotoRec messages are being saved, not printed to the terminal.')
+        print('Full output:', stdout_path)
+        print('Diagnostic output:', stderr_path)
+        print('Filtered error messages:', error_path)
+
+        start = time.monotonic()
+        total = 0
+        last_status = ''
+        pending = {'stdout': bytearray(), 'stderr': bytearray()}
+
+        def show_status(force: bool = False) -> None:
+            nonlocal last_status
+            if not sys.stdout.isatty():
+                return
+            secs = int(time.monotonic() - start)
+            status = (f'PhotoRec running | {secs // 3600:02d}:'
+                      f'{secs % 3600 // 60:02d}:{secs % 60:02d} elapsed | '
+                      f'Error messages: {total:,}')
+            if force or status != last_status:
+                # Erase only this status line, never the entire terminal.
+                print('\r' + status + ' ' * max(0, len(last_status) - len(status)),
+                      end='', flush=True)
+                last_status = status
+
+        def handle_record(which: str, raw_line: bytes) -> None:
+            nonlocal total
+            if not raw_line.strip():
+                return
+            text = raw_line.decode('utf-8', errors='replace')
+            text = _ANSI_ESCAPE.sub('', text)
+            text = ''.join(ch if ch == '\t' or ch.isprintable() else ' ' for ch in text)
+            if _error_message(text):
+                total += 1
+                # Truncate one extremely long message, not the entire output.
+                matched.write(f'[{which}] {text[:4096]}\n')
+                matched.flush()
+                show_status(force=True)
+
+        # This process remains in the user's sudo-authenticated terminal
+        # session, matching the established behavior of the raw scan path.
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                bufsize=0)
+        assert proc.stdout is not None and proc.stderr is not None
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ, ('stdout', out_file))
+                selector.register(proc.stderr, selectors.EVENT_READ, ('stderr', err_file))
+                show_status(force=True)
+                while selector.get_map():
+                    for key, _ in selector.select(timeout=1):
+                        stream, destination = key.data
+                        chunk = os.read(key.fileobj.fileno(), 65536)
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                            continue
+                        destination.write(chunk)
+                        destination.flush()
+                        buffered = pending[stream]
+                        # Both CR and LF are record separators: PhotoRec uses
+                        # CR for progress updates, sometimes interleaved with errors.
+                        buffered.extend(chunk)
+                        segments = re.split(br'[\r\n]', buffered)
+                        pending[stream] = bytearray(segments.pop())
+                        for entry in segments:
+                            handle_record(stream, entry)
+                        # Bound per-stream memory even if a program emits a
+                        # giant record with no newline or carriage return.
+                        if len(pending[stream]) > 65536:
+                            handle_record(stream, pending[stream])
+                            pending[stream].clear()
+                    show_status()
+            for stream, buffered in pending.items():
+                if buffered:
+                    handle_record(stream, buffered)
+            rc = proc.wait()
+        except BaseException:
+            # Ctrl+C normally reaches PhotoRec through the terminal too.
+            # Terminate only the launched process, never the terminal group.
+            if proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            raise
+        finally:
+            proc.stdout.close()
+            proc.stderr.close()
+            if sys.stdout.isatty() and last_status:
+                print()
+        print(f'PhotoRec finished (exit code {rc}); error messages captured: {total:,}')
+        print('Complete output and error files remain on the archive destination.')
+        return {'exit_code': rc, 'error_count': total,
+                'error_log': str(error_path),
+                'stdout_log': str(stdout_path), 'stderr_log': str(stderr_path)}
+
+
 def _run_recovery(disk: dict, dest: str, *, image: bool) -> dict:
     disk = _source(disk)
     tool = 'ddrescue' if image else 'photorec'
@@ -406,11 +565,21 @@ def _run_recovery(disk: dict, dest: str, *, image: bool) -> dict:
     event = store.start_analysis(disk, 'disk_image' if image else 'file_recovery',
                                  {'tool': tool, 'destination': str(base)})
     try:
-        # Inherit terminal so user can monitor progress and interact with Ctrl+C.
-        rc = subprocess.run(argv, check=False).returncode
+        if image:
+            # Preserve existing interactive ddrescue progress reporting.
+            rc = subprocess.run(argv, check=False).returncode
+            output = {}
+        else:
+            output = _run_photorec_captured(argv, base)
+            rc = output['exit_code']
         result = {'tool': tool, 'exit_code': rc, 'destination': str(base),
-                  'mapfile': str(mapfile) if image else None}
+                  'mapfile': str(mapfile) if image else None, **output}
         store.finish_analysis(event, report=result, success=rc == 0)
+        if not image and result['error_count']:
+            print(f'Captured {result["error_count"]:,} possible error messages. '
+                  'These are messages, not necessarily unique disk defects.')
+            if sys.stdin.isatty() and input('View captured errors now? (y/N): ').strip().lower() == 'y':
+                _show_recovery_errors(Path(result['error_log']))
         return result
     except BaseException as exc:
         store.finish_analysis(event, report={'error': str(exc)[:500], 'destination': str(base)}, success=False)
